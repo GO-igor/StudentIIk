@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 from admin import Admin, Problem
 from guard import Guard
 from ishka import Dialog, Model
+from dates import tomsk_now
 from store import DEFAULT_DB, GUEST_NOTICE, Store, guest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -100,7 +101,7 @@ class App:
         self.hint = f"python accounts.py{f' --db {args.db}' if args.db else ''} add ivanov --group 8К51"
         self.admin_code = secrets.token_urlsafe(18)  # код страницы администратора: новый при каждом запуске
         self.admins = {}  # входы администратора: токен -> время последнего запроса
-        self.admin = Admin(self.db_path, lambda: self.now or dt.datetime.now(), log=lambda line: print(line, flush=True))
+        self.admin = Admin(self.db_path, lambda: self.now or tomsk_now(), log=lambda line: print(line, flush=True))
 
     def log(self, line):
         if self.args.debug:
@@ -198,7 +199,9 @@ class App:
             return None, (401, "Неверный логин или пароль.")
         self.login_ok(ip, t)
         if not self.now:  # прошедшее удаляем только по настоящим часам, с --now (проверка) — нет
-            store.purge_posts(dt.datetime.now().strftime("%Y-%m-%d %H:%M"))
+            now = tomsk_now().strftime("%Y-%m-%d %H:%M")
+            store.purge_posts(now)
+            store.purge_notes(now)
         pw_hash = store.account(account_id=acc["id"])["pw_hash"]
         dialog = Dialog(self.model, self.guard, store, acc, self.now, frozen=bool(self.now), debug=self.args.debug,
                         log=self.log)
@@ -578,6 +581,16 @@ class Handler(BaseHTTPRequestHandler):
         s = app.session(token)
         if not s:
             return self.error(401, "Нужно войти")
+        if path == "/api/vk/code":
+            with s.lock:
+                if not app.refresh(s):
+                    return self.error(401, "Нужно войти")
+                if s.guest:
+                    return self.error(403, "Войди в аккаунт, чтобы подключить VK")
+                code = s.store.vk_code(s.acc["id"], tomsk_now())
+            group = os.getenv("VK_GROUP_ID", "")
+            return self.send_json(200, {"code": code, "group_id": group if group.isdecimal() else None},
+                                  self.renew(token, s))
         if path == "/api/chat":
             text = unicodedata.normalize("NFC", str(data.get("text") or "")).strip()
             if not text:

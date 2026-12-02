@@ -10,6 +10,11 @@ ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}( [0-9]{2}:[0-9]{2})?")
 MOMENT_KEYS = ("fire_at", "class_at", "due", "at")  # момент: «в пт 23 октября в 09:00», «завтра», «сегодня в 10:25»
 
 
+def tomsk_now():
+    """Время Томска для расписания и строк SQLite, независимо от часового пояса ОС."""
+    return dt.datetime.now(dt.timezone(dt.timedelta(hours=7))).replace(tzinfo=None, second=0, microsecond=0)
+
+
 def fmt(t: dt.datetime) -> str:
     return t.strftime("%Y-%m-%d %H:%M")
 
@@ -88,6 +93,20 @@ def remind_time(now, in_minutes=None, in_hours=None, in_days=None, at=None):
     else:
         return None, None
     return (fire, None) if fire > now else (None, "time_in_past")
+
+
+def chat_time(text):
+    """Короткий ответ на вопрос о времени или время после «напомни»."""
+    text = text.strip().lower().strip(" .!?")
+    m = re.fullmatch(r"через (\d+) (минут[уы]?|час(?:а|ов)?|д(?:ень|ня|ней))", text)
+    if m:
+        unit = {"м": "in_minutes", "ч": "in_hours", "д": "in_days"}[m[2][0]]
+        return {unit: int(m[1])}
+    m = re.fullmatch(r"(?:(сегодня|завтра|\d{4}-\d{2}-\d{2})\s+)?(?:в\s+)?(\d{1,2}:\d{2})", text)
+    if m:
+        day = {"сегодня": "today", "завтра": "tomorrow"}.get(m[1], m[1])
+        return {"at": " ".join(filter(None, (day, m[2])))}
+    return {}
 
 
 def date_words(d: dt.date) -> str:

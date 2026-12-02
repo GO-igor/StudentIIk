@@ -337,6 +337,10 @@
       "type": "string",
       "description": "next_class|tomorrow|monday..saturday|YYYY-MM-DD"
      },
+     "remind_at": {
+      "type": "string",
+      "description": "Когда прислать напоминание по Томску, отдельно от срока сдачи: HH:MM, tomorrow HH:MM или YYYY-MM-DD HH:MM. Без времени — в 19:00 накануне пары."
+     },
      "subgroup": {
       "type": "integer",
       "enum": [

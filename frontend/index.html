@@ -46,10 +46,12 @@
         <svg viewBox="0 0 7 7" shape-rendering="crispEdges" aria-hidden="true"><path d="M3 0h1v3h3v1H4v3H3V4H0V3h3z"/></svg>
         <span class="label">Новый чат</span>
       </button>
+      <button class="px-btn" type="button" id="vk-connect" hidden>Подключить VK</button>
     </div>
 
     <main class="chat-main" id="scroller">
       <div class="chat-column">
+        <div class="notice" id="vk-instructions" role="status" hidden></div>
         <div class="notice" id="notice" hidden>
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg>
           <span><span id="notice-text"></span> <a href="/login" id="notice-login">Войти</a></span>

@@ -4,7 +4,7 @@
 import datetime as dt
 from campus import Campus, ENG_TEACHERS, GUARD, SUBJECTS, resolve_subject
 from conversation import Rec
-from dates import fmt, parse_at, parse_day
+from dates import fmt, parse_at, parse_day, remind_time
 
 POST_LIMIT = 10  # сколько действующих объявлений и Д/З (вместе) может быть у группы
 ANNOUNCE_DAYS = 7  # сколько хранится объявление без даты
@@ -84,7 +84,12 @@ class Starosta:
         return None
 
     def _post(self, kind, data, until, subgroup):
-        self.store.add_post(self.account_id, self.profile["group"], kind, data, until, subgroup=subgroup, created=fmt(self.now))
+        with self.store.db:
+            self.store.db.execute("BEGIN IMMEDIATE")
+            full = self._posts_full()
+            if full:
+                return full
+            self.store.add_post(self.account_id, self.profile["group"], kind, data, until, subgroup=subgroup, created=fmt(self.now))
         out = {"recipients": self.store.members(self.profile["group"], subgroup, exclude=self.account_id)}
         return out | ({"subgroup": subgroup} if subgroup else {})
 
@@ -126,12 +131,10 @@ class Starosta:
             until = fmt(when)
         else:
             until = fmt(self.now + dt.timedelta(days=ANNOUNCE_DAYS))
-        full = self._posts_full()
-        if full:
-            return full
-        return {"ok": True} | data | {"until": until} | self._post("announcement", data, until, subgroup)
+        sent = self._post("announcement", data, until, subgroup)
+        return sent if "error" in sent else {"ok": True, **data, "until": until, **sent}
 
-    def group_add_homework(self, subject, task, due="next_class", subgroup=None):
+    def group_add_homework(self, subject, task, due="next_class", subgroup=None, remind_at=None):
         err = self._starosta(subgroup)
         if err:
             return err
@@ -158,16 +161,24 @@ class Starosta:
             r = min(outs, key=lambda x: x["due"])
         dues = {x["due"] for x in outs} | {r["due"]}
         until = max(d if " " in d else d + " 23:59" for d in dues | {x["due"] for _, x in alls})
-        full = self._posts_full()
-        if full:
-            return full
-        sent = self._post("homework", {"code": code, "subject": name, "task": task, "due": r["due"], "spec": due}, until, subgroup)
+        timing = {}
+        if remind_at:
+            fire, error = remind_time(self.now, None, None, None, remind_at)
+            if error:
+                return {"error": error, "arg": "remind_at"}
+            earliest = min(d if " " in d else d + " 23:59" for d in dues)
+            if fmt(fire) >= earliest:
+                return {"error": "reminder_after_due", "due": earliest}
+            timing["remind_at"] = fmt(fire)
+        sent = self._post("homework", {"code": code, "subject": name, "task": task, "due": r["due"], "spec": due, **timing}, until, subgroup)
+        if "error" in sent:
+            return sent
         out = {"ok": True, "subject": name, "due": r["due"]}
         if len(dues) > 1:
             out["due_differs"] = True  # у разных подгрупп (групп английского) пара в разное время
         elif r["no_class_that_day"]:
             out["no_class_that_day"] = True
-        return out | sent
+        return out | timing | sent
 
     def group_delete_post(self, kind=None, numbers=None, query=None, all=None):
         err = self._starosta()

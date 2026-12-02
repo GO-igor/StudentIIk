@@ -6,6 +6,8 @@ Store(":memory:") — база в памяти (генератор датасе�
 этим же классом."""
 import datetime as dt, hashlib, hmac, json, os, pathlib, secrets, sqlite3, unicodedata
 
+from dates import tomsk_now
+
 DEFAULT_DB = pathlib.Path(__file__).parent / "db" / "ishka.sqlite"
 ROLES = ("student", "starosta")
 KINDS = ("announcement", "homework")
@@ -23,8 +25,6 @@ CREATE TABLE IF NOT EXISTS accounts (
     english_teacher TEXT,
     adaptation INTEGER NOT NULL DEFAULT 0,
     brief_date TEXT,                        -- в какой день уже показан утренний брифинг
-    tg_chat_id INTEGER,                     -- Telegram-чат, куда бот (notify.py) шлёт уведомления; NULL — не подключён
-    tg_since TEXT,                          -- когда подключён: объявления старосты шлём начиная с этого момента
     created TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS notes (          -- личные заметки и напоминания
@@ -49,13 +49,28 @@ CREATE TABLE IF NOT EXISTS group_posts (    -- объявления и Д/З о�
 );
 CREATE INDEX IF NOT EXISTS group_posts_grp ON group_posts (grp, until);
 """
-# создаётся в _telegram_columns: notify.py помнит, кому что уже отправил
-POST_SENT = """
-CREATE TABLE IF NOT EXISTS post_sent (      -- кому бот уже отправил объявление или Д/З старосты (не слать дважды)
+# Новые таблицы не изменяют старые идентификаторы, группы или содержимое публикаций.
+DELIVERY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS vk_links (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    peer_id INTEGER NOT NULL UNIQUE,
+    brief_date TEXT
+);
+CREATE TABLE IF NOT EXISTS vk_codes (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    digest TEXT NOT NULL UNIQUE,
+    expires TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS post_delivery (
     post_id INTEGER NOT NULL REFERENCES group_posts(id) ON DELETE CASCADE,
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    sent_at TEXT NOT NULL,
-    PRIMARY KEY (post_id, account_id)
+    channel TEXT NOT NULL,
+    PRIMARY KEY (account_id, channel, post_id)
+);
+CREATE TABLE IF NOT EXISTS note_delivery (
+    note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    channel TEXT NOT NULL,
+    PRIMARY KEY (note_id, channel)
 );
 """
 
@@ -117,7 +132,7 @@ def guest():
 
 
 def _now():
-    return dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    return tomsk_now().strftime("%Y-%m-%d %H:%M")
 
 
 class Store:
@@ -132,7 +147,7 @@ class Store:
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript(SCHEMA)
         self._migrate()
-        self._telegram_columns()
+        self.db.executescript(DELIVERY_SCHEMA)
         self._normalize()
 
     def _migrate(self):
@@ -189,28 +204,6 @@ class Store:
         finally:
             self.db.execute("PRAGMA foreign_keys = ON")
 
-    def _telegram_columns(self):
-        """База до 15.10.2026: без Telegram (tg_chat_id, tg_since и таблица post_sent). Не в SCHEMA, чтобы старую базу,
-        открытую только для чтения или занятую другим процессом, можно было читать, как раньше."""
-        cols = {r[1] for r in self.db.execute("PRAGMA table_info(accounts)")}
-        tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        indexes = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-        self.telegram = {"tg_chat_id", "tg_since"} <= cols  # False — старую базу пока не удалось перенести (занята)
-        if self.telegram and "post_sent" in tables and "accounts_tg" in indexes:
-            return
-        try:
-            for c, t in (("tg_chat_id", "INTEGER"), ("tg_since", "TEXT")):
-                if c not in cols:
-                    self.db.execute(f"ALTER TABLE accounts ADD COLUMN {c} {t}")
-            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS accounts_tg ON accounts (tg_chat_id)")
-            self.db.execute(POST_SENT)
-            self.db.commit()
-            self.telegram = True
-        except sqlite3.OperationalError as e:
-            self.db.rollback()
-            if "readonly" not in str(e) and "locked" not in str(e):
-                raise
-
     def _normalize(self):
         """База от первой версии: логины и группы хранились как введены (Петров, 8к51) — приводим к login_key/group_key."""
         for r in self.db.execute("SELECT id, login, grp FROM accounts").fetchall():
@@ -260,7 +253,7 @@ class Store:
     def accounts(self):
         return [dict(r) for r in self.db.execute(
             "SELECT id, login, role, name, grp, subgroup, english_teacher, adaptation, pw_hash != '!' AS can_login, "
-            f"{'tg_chat_id IS NOT NULL' if self.telegram else '0'} AS telegram "
+            "EXISTS(SELECT 1 FROM vk_links WHERE account_id = accounts.id) AS vk "
             "FROM accounts ORDER BY grp, role = 'starosta' DESC, login")]
 
     def update_account(self, login, **fields):
@@ -286,13 +279,16 @@ class Store:
         return cur.rowcount > 0
 
     def set_password(self, login, password):
-        """Новый пароль (или '!' — вход закрыт). Telegram отключается: если старый пароль узнал кто-то чужой,
-        уведомления ему больше не придут; студент подключится заново через /login."""
-        tg = ", tg_chat_id = NULL, tg_since = NULL" if self.telegram else ""
-        cur = self.db.execute(f"UPDATE accounts SET pw_hash = ?{tg} WHERE login = ?",
-                              (hash_password(password) if password else "!", login_key(login)))
-        self.db.commit()
-        return cur.rowcount > 0
+        """Смена пароля одновременно отзывает привязку VK и выданный код."""
+        with self.db:
+            row = self.account(login=login)
+            if not row:
+                return False
+            self.db.execute("UPDATE accounts SET pw_hash = ? WHERE id = ?",
+                            (hash_password(password) if password else "!", row["id"]))
+            for table in ("vk_links", "vk_codes"):
+                self.db.execute(f"DELETE FROM {table} WHERE account_id = ?", (row["id"],))
+        return True
 
     def remove_account(self, login):
         cur = self.db.execute("DELETE FROM accounts WHERE login = ?", (login_key(login),))
@@ -388,36 +384,73 @@ class Store:
         return n
 
     def purge_notes(self, now):
-        """Удалить напоминания всех студентов, время которых прошло (раньше now 'YYYY-MM-DD HH:MM'): сайт к этому
-        моменту их уже отправил. Заметки без времени остаются. Возвращает число удалённых."""
-        n = self.db.execute("DELETE FROM notes WHERE fire_at IS NOT NULL AND fire_at < ?", (now,)).rowcount
-        self.db.commit()
-        return n
+        """Оставить неделю на доставку, если студент не заходил или бот был выключен."""
+        cutoff = (dt.datetime.fromisoformat(now) - dt.timedelta(days=7)).isoformat(" ", timespec="minutes")
+        with self.db:
+            return self.db.execute("DELETE FROM notes WHERE fire_at <= ?", (cutoff,)).rowcount
 
-    # ---------- Telegram (notify.py) ----------
-    def link_telegram(self, account_id, chat_id, now):
-        """Чат подключён к аккаунту. Один чат — один аккаунт: у прежнего аккаунта этого чата он отключается."""
-        self.db.execute("UPDATE accounts SET tg_chat_id = NULL, tg_since = NULL WHERE tg_chat_id = ?", (chat_id,))
-        self.db.execute("UPDATE accounts SET tg_chat_id = ?, tg_since = ? WHERE id = ?", (chat_id, now, account_id))
-        self.db.commit()
+    def vk_code(self, account_id, now):
+        code = secrets.token_urlsafe(12)
+        digest = hashlib.sha256(code.encode()).hexdigest()
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO vk_codes VALUES (?, ?, ?)",
+                            (account_id, digest, (now + dt.timedelta(minutes=10)).isoformat()))
+        return code
 
-    def unlink_telegram(self, chat_id):
-        """Отключить чат. Возвращает логин аккаунта или None, если чат не был подключён."""
-        row = self.db.execute("SELECT login FROM accounts WHERE tg_chat_id = ?", (chat_id,)).fetchone()
-        self.db.execute("UPDATE accounts SET tg_chat_id = NULL, tg_since = NULL WHERE tg_chat_id = ?", (chat_id,))
-        self.db.commit()
-        return row["login"] if row else None
+    def redeem_vk_code(self, code, peer, now):
+        digest = hashlib.sha256(code.encode()).hexdigest()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute("SELECT account_id FROM vk_codes WHERE digest = ? AND expires > ?",
+                                  (digest, now.isoformat())).fetchone()
+            if not row:
+                return False
+            self.db.execute("DELETE FROM vk_codes WHERE account_id = ?", (row[0],))
+            self.db.execute("DELETE FROM vk_links WHERE peer_id = ? AND account_id != ?", (peer, row[0]))
+            self.db.execute("INSERT INTO vk_links(account_id, peer_id) VALUES (?, ?) "
+                            "ON CONFLICT(account_id) DO UPDATE SET peer_id = excluded.peer_id", (row[0], peer))
+        return True
 
-    def telegram_accounts(self):
-        rows = self.db.execute("SELECT * FROM accounts WHERE tg_chat_id IS NOT NULL ORDER BY id").fetchall()
-        return [{k: r[k] for k in r.keys() if k != "pw_hash"} for r in rows]
+    def unlink_vk(self, peer):
+        with self.db:
+            return self.db.execute("DELETE FROM vk_links WHERE peer_id = ?", (peer,)).rowcount > 0
 
-    def sent_posts(self, account_id):
-        return {r[0] for r in self.db.execute("SELECT post_id FROM post_sent WHERE account_id = ?", (account_id,))}
+    def vk_peer(self, account_id):
+        row = self.db.execute("SELECT peer_id FROM vk_links WHERE account_id = ?", (account_id,)).fetchone()
+        return row[0] if row else None
 
-    def mark_post_sent(self, post_id, account_id, now):
-        self.db.execute("INSERT OR IGNORE INTO post_sent (post_id, account_id, sent_at) VALUES (?, ?, ?)", (post_id, account_id, now))
-        self.db.commit()
+    def vk_accounts(self):
+        return [dict(r) for r in self.db.execute(
+            "SELECT a.id, a.login, a.grp, a.role, a.subgroup, a.adaptation, a.english_teacher, "
+            "v.peer_id, v.brief_date FROM vk_links v JOIN accounts a ON a.id = v.account_id")]
+
+    def delivered_ids(self, account_id, channel):
+        posts = self.db.execute("SELECT post_id FROM post_delivery WHERE account_id = ? AND channel = ?",
+                                (account_id, channel))
+        notes = self.db.execute("SELECT note_id FROM note_delivery JOIN notes ON notes.id = note_id "
+                                "WHERE account_id = ? AND channel = ?", (account_id, channel))
+        return {("post", r[0]) for r in posts} | {("note", r[0]) for r in notes}
+
+    def mark_delivery(self, account_id, channel, kind, key):
+        """Атомарная отметка. Удалённая запись или повторный опрос не создают событие."""
+        with self.db:
+            if kind == "post":
+                cur = self.db.execute("INSERT OR IGNORE INTO post_delivery SELECT id, ?, ? FROM group_posts WHERE id = ?",
+                                      (account_id, channel, key))
+            else:
+                cur = self.db.execute("INSERT OR IGNORE INTO note_delivery SELECT id, ? FROM notes "
+                                      "WHERE id = ? AND account_id = ?", (channel, key, account_id))
+                if cur.rowcount and channel in ("web", "vk"):
+                    self.db.execute(
+                        "DELETE FROM notes WHERE id = ? "
+                        "AND EXISTS(SELECT 1 FROM note_delivery WHERE note_id = notes.id AND channel = 'web') "
+                        "AND (NOT EXISTS(SELECT 1 FROM vk_links WHERE account_id = notes.account_id) "
+                        "OR EXISTS(SELECT 1 FROM note_delivery WHERE note_id = notes.id AND channel = 'vk'))", (key,))
+            return cur.rowcount > 0
+
+    def set_vk_brief_date(self, account_id, day):
+        with self.db:
+            self.db.execute("UPDATE vk_links SET brief_date = ? WHERE account_id = ?", (day, account_id))
 
     def set_brief_date(self, account_id, day):
         self.db.execute("UPDATE accounts SET brief_date = ? WHERE id = ?", (day, account_id))

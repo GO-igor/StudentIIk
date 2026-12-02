@@ -270,6 +270,7 @@
   // ---------- пользователь ----------
   function showUser(me) {
     user = me.user;
+    $("vk-connect").hidden = user.guest;
     $("user-name").textContent = user.guest ? "Гость" : user.name;
     const sub = $("user-sub");
     sub.textContent = "";
@@ -401,6 +402,29 @@
   // ---------- кнопки ----------
   scroller.addEventListener("scroll", () => toBottom.classList.toggle("show", !nearBottom()));
   toBottom.addEventListener("click", () => scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" }));
+
+  $("vk-connect").addEventListener("click", async () => {
+    const button = $("vk-connect"), notice = $("vk-instructions");
+    button.disabled = true;
+    try {
+      const { code, group_id } = await Api.post("/api/vk/code");
+      notice.textContent = `Отправь в личные сообщения сообщества Ишки команду /link ${code}. Код действует 10 минут. Для отключения отправь /stop.`;
+      if (group_id) {
+        const community = el("a", "", "Открыть сообщения сообщества");
+        community.href = "https://vk.me/club" + group_id;
+        community.target = "_blank";
+        community.rel = "noopener noreferrer";
+        notice.append(" ", community);
+      }
+      notice.hidden = false;
+      scroller.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (err) {
+      if (err.status === 401) return toLogin();
+      toast(err.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
 
   $("logout").addEventListener("click", async (e) => {
     e.currentTarget.disabled = true;

@@ -7,12 +7,12 @@ Model — соединение с сервером модели, одно на �
 Dialog — один разговор: история, номера показанных списков, сработавшие напоминания и утренний брифинг.
 Пишет заметки по ходу (вызовы инструментов, ошибки сервера) через log(строка): chat.py их печатает.
 """
-import datetime as dt, json, threading, urllib.error, urllib.request
+import datetime as dt, json, re, threading, urllib.error, urllib.request
 from backend import Backend
-from dates import with_words
+from dates import chat_time, fmt, remind_time, tomsk_now, with_words
 from conversation import Conversation
 from system_prompt import system
-from records import reminder_line
+from notifications import BRIEF_FROM, BRIEF_TO, pending_notifications
 from prompt_format import (TOOLS, tools_for, BROKEN, CALL_THRESHOLD, render, answer_prefix, parse_calls, answer_text,
                            call_msg, tool_msg, first_token_probs, tool_call_prob, pick_template)
 
@@ -22,8 +22,10 @@ KEEP_TURNS = 8    # сколько последних вопросов помн�
 N_PREDICT = 1024  # предел длины ответа в токенах; самые длинные ответы в датасете ~400
 FALLBACK = "Не получилось ответить. Попробуй сформулировать иначе."
 BRIEF_Q = "[авто] утренний брифинг"
-BRIEF_FROM, BRIEF_TO = dt.time(7, 30), dt.time(12, 0)  # утренний брифинг сам — при первом входе за день в это время
-TG_GRACE = 2  # минут: у кого подключён Telegram, напоминание сначала ждёт бота (notify.py), потом его покажет чат
+NOTE_QUESTION = "Когда тебе напомнить? Можно указать время или ответить «без напоминания»."
+NOTE_REFUSAL = re.compile(
+    r"(?:нет(?:,? (?:спасибо|не надо|не нужно))?|без (?:времени|напоминани[яй])|не (?:надо|нужно|напоминай)|"
+    r"(?:просто |только )(?:запиши|сохрани|заметка|записка))", re.I)
 
 
 class ContextOverflow(Exception):
@@ -42,7 +44,7 @@ class ServerError(Exception):
 
 
 def minute_now():
-    return dt.datetime.now().replace(second=0, microsecond=0)
+    return tomsk_now()
 
 
 def _quiet(_):
@@ -207,8 +209,9 @@ class Dialog:
     часы стоят, прошедшее не удаляется (напоминания показываются, но остаются в базе), а записанное в разговоре
     сохраняется в базу как обычно."""
 
-    def __init__(self, model, guard, store, acc, now=None, frozen=False, debug=False, log=print):
+    def __init__(self, model, guard, store, acc, now=None, frozen=False, debug=False, log=print, channel="web"):
         self.model, self.guard, self.store, self.acc, self.debug, self.log = model, guard, store, acc, debug, log
+        self.channel = channel
         self.frozen = frozen
         self.now = now or minute_now()
         self.conv = Conversation()  # номера показанных списков и «удалить все?» — на весь разговор
@@ -218,6 +221,7 @@ class Dialog:
         self.tools = []     # вызовы инструментов в текущем ходе: [(имя, аргументы)]
         self.brief_day = acc.get("brief_date")
         self.brief_retry = [0, None]  # брифинг не получился: сколько раз и когда пробовать снова (через 5 минут, до 3 раз)
+        self.pending_note = None
         self.told = set()  # с подменённым временем напоминания не удаляются: каждое показываем один раз
 
     def set_profile(self, profile):
@@ -229,6 +233,7 @@ class Dialog:
     def reset(self):
         """Начать разговор заново: история и номера списков забываются, база не меняется."""
         self.conv = self.backend.conv = Conversation()
+        self.pending_note = None
         self.msgs[1:] = []
 
     def forget_old(self, keep):
@@ -249,16 +254,47 @@ class Dialog:
             self.log(f"  [модель: {text!r}]" if not self.guard.check(text or "") else "  [модель: скрыто, в ответе запретная фраза]")
         return text, calls
 
+    def fill_homework_time(self, args):
+        """Старые веса могут опустить remind_at, даже когда правильно выбрали инструмент."""
+        match = re.search(r"\bнапомни(?:ть)?\s+([^,;]+)", self.question, re.I)
+        if not match:
+            return
+        timing = chat_time(match[1])
+        if timing.get("at"):
+            args["remind_at"] = timing["at"]
+        elif timing:
+            fire, error = remind_time(self.now, timing.get("in_minutes"), timing.get("in_hours"),
+                                      timing.get("in_days"), None)
+            if fire:
+                args["remind_at"] = fmt(fire)
+            elif error:
+                args["remind_at"] = match[1]
+        elif re.search(r"\d|вечером|утром|завтра|сегодня", match[1], re.I):
+            # Неразобранное явно заданное время вернёт bad_time, чтобы Ишка запросила уточнение.
+            args["remind_at"] = match[1]
+
     def run_tools(self, calls):
         """Выполняет вызовы и дописывает их в историю так же, как в датасете."""
         results = []
+        prompt = None
         for name, args in calls:
             try:
                 if name not in NAMES:
                     raise ValueError(f"нет такого инструмента: {name}")
                 if not isinstance(args, dict):
                     raise ValueError("аргументы должны быть объектом")
+                if name == "group_add_homework" and not args.get("remind_at"):
+                    self.fill_homework_time(args)
                 res = self.backend.call(name, args)
+                if name == "add_note":
+                    if res.get("error") == "ask_note_time":
+                        if self.note_refused:
+                            res = self.backend.save_note(res["text"])
+                        else:
+                            self.pending_note = res["text"]
+                            prompt = NOTE_QUESTION
+                    elif res.get("ok"):
+                        self.pending_note = None
             except Exception as e:  # чужой инструмент или аргументы не по схеме
                 res = {"error": f"{type(e).__name__}: {e}"}
             self.log(f"  [{name} {args}]")
@@ -266,6 +302,7 @@ class Dialog:
             results.append(tool_msg(name, res))
         self.msgs.append(call_msg(calls))
         self.msgs.extend(results)
+        return prompt
 
     def answer(self):
         """Один вопрос: вызовы инструментов, пока модель не ответит текстом. Возвращает текст или None."""
@@ -288,7 +325,9 @@ class Dialog:
                     if hit:  # инструмент с запретной фразой не выполняем
                         raise Blocked(hit)
                     seen.add(key)
-                    self.run_tools(calls)
+                    prompt = self.run_tools(calls)
+                    if prompt:
+                        return prompt
                 continue
             clean = answer_text(text)
             hit = self.guard.check(clean or text or "")  # пустой ответ: проверяем сырой, его покажем вместо ответа
@@ -308,6 +347,12 @@ class Dialog:
         kind — "answer", "blocked" или "fallback"; text — что сказать (у "blocked" бывает None: промолчать);
         tools — [(имя, аргументы)], ok — получилось ли ответить; у "fallback" ещё error (ошибка сервера или None),
         interrupted и raw (сырой ответ модели)."""
+        self.question = q
+        previous = self.msgs[-1].get("content", "") or ""
+        reply = q.strip().rstrip(".!").strip()
+        self.note_refused = bool(NOTE_REFUSAL.fullmatch(reply)) and (
+            self.pending_note is not None or (self.msgs[-1]["role"] == "assistant" and "?" in previous
+            and re.search(r"напомни|врем[яе]|во сколько", previous, re.I)))
         self.msgs.append({"role": "user", "content": q})
         self.forget_old(KEEP_TURNS)
         self.last_raw, self.tools = "", []
@@ -315,7 +360,25 @@ class Dialog:
         self.conv.new_turn()
         interrupted = False
         try:
-            text, err = self.answer(), None
+            timing = chat_time(reply) if self.pending_note else {}
+            if self.pending_note and (self.note_refused or timing):
+                args = {"text": self.pending_note, **timing}
+                result = (self.backend.save_note(self.pending_note) if self.note_refused
+                          else self.backend.call("add_note", args))
+                self.tools.append(("add_note", args))
+                if result.get("ok"):
+                    text = (f"Напомню {result['fire_at']} по Томску." if timing else "Сохранила заметку без напоминания.")
+                    self.pending_note = None
+                elif result.get("error") == "limit":
+                    text = f"Уже есть {result['limit']} записей. Удали одну, чтобы добавить заметку."
+                    self.pending_note = None
+                else:
+                    text = NOTE_QUESTION
+                err = None
+            else:
+                if q != BRIEF_Q:
+                    self.pending_note = None
+                text, err = self.answer(), None
         except (ContextOverflow, ServerError) as e:  # даже один вопрос не влез в контекст или сервер недоступен
             text, err = None, e
         except KeyboardInterrupt:  # Ctrl+C во время ответа: вопрос отменяется, чат продолжается
@@ -359,20 +422,16 @@ class Dialog:
         по порядку. Возвращает True, если что-то было."""
         printed = False
         self.clock()
-        # notify.py мог отметить брифинг или подключить Telegram
         cur = None if self.frozen else self.store.account(account_id=self.acc["id"])
-        due = self.backend.due_reminders(delete=False)
-        if cur and cur.get("tg_chat_id"):  # напоминание пришлёт бот; чат покажет его, только если бот не успел
-            late = (self.now - dt.timedelta(minutes=TG_GRACE)).strftime("%Y-%m-%d %H:%M")
-            due = [r for r in due if r["fire_at"] <= late]
-        if due and not self.frozen:
-            self.store.delete_notes(self.acc["id"], [r["id"] for r in due])
-        for r in due:
-            key = json.dumps(r, sort_keys=True)
-            if key not in self.told:
-                self.told.add(key)
-                on_event({"kind": "reminder", "text": reminder_line(r)})
-                printed = True
+        for kind, key, text in pending_notifications(self.backend, self.channel):
+            if self.frozen:
+                if (kind, key) in self.told:
+                    continue
+                self.told.add((kind, key))
+            elif not self.store.mark_delivery(self.acc["id"], self.channel, kind, key):
+                continue
+            on_event({"kind": "reminder", "text": text})
+            printed = True
         if cur and (cur.get("brief_date") or "") > (self.brief_day or ""):
             self.brief_day = cur["brief_date"]
         today = self.now.date().isoformat()

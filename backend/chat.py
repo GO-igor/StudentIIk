@@ -21,6 +21,7 @@ chat.py сам собирает промпт ровно как при обуче
 import argparse, datetime as dt, getpass, os, select, sys, unicodedata
 from guard import Guard
 from ishka import Dialog, Model
+from dates import tomsk_now
 from store import DEFAULT_DB, GUEST_NOTICE, Store, guest
 
 ap = argparse.ArgumentParser()
@@ -36,7 +37,7 @@ ap.add_argument("--db", help="база аккаунтов (по умолчани
 ap.add_argument("--debug", action="store_true", help="печатать сырой ответ модели")
 a = ap.parse_args()
 
-now = dt.datetime.fromisoformat(a.now) if a.now else dt.datetime.now().replace(second=0, microsecond=0)
+now = dt.datetime.fromisoformat(a.now) if a.now else tomsk_now()
 guard = Guard()  # запретные фразы из db/blocklist.json: в вопросе, в ответе и в вызовах инструментов
 if guard.error:
     raise SystemExit(f"Не читается список запретных фраз {guard.error.split(';')[0]}. Исправь файл и запусти снова.")
@@ -67,7 +68,7 @@ else:
     print(GUEST_NOTICE)
     print("Войти: python chat.py --login <логин>" + ("" if os.path.exists(path) else f" (аккаунт заводится так:\n{hint})"))
 model = Model(a.url, a.api, a.name, a.debug)
-dialog = Dialog(model, guard, store, acc, now, frozen=bool(a.now), debug=a.debug)
+dialog = Dialog(model, guard, store, acc, now, frozen=bool(a.now), debug=a.debug, channel="cli")
 model.prepare()  # номер токена <tool_call> (заодно проверка, что сервер отвечает) и шаблон чата из .gguf
 
 

@@ -237,7 +237,7 @@ class Admin:
             counts = dict(st.db.execute("SELECT account_id, COUNT(*) FROM notes GROUP BY account_id").fetchall())
             created = dict(st.db.execute("SELECT id, created FROM accounts").fetchall())
             accounts = [a | {"notes": counts.get(a["id"], 0), "created": created.get(a["id"]),
-                             "can_login": bool(a["can_login"]), "telegram": bool(a["telegram"]),
+                             "can_login": bool(a["can_login"]), "vk": bool(a["vk"]),
                              "adaptation": bool(a["adaptation"])} for a in st.accounts()]
             posts = dict(st.db.execute("SELECT grp, COUNT(*) FROM group_posts GROUP BY grp").fetchall())
         groups = sorted({a["grp"] for a in accounts} | set(posts))
@@ -331,9 +331,10 @@ class Admin:
         pw = pw or new_password()
         with self.store() as st:
             acc = self.account(st, login)
+            linked = bool(st.vk_peer(acc["id"]))
             st.set_password(login, pw)
         self.note(f"новый пароль у {acc['login']}")
-        return {"login": acc["login"], "password": pw if generated else None, "telegram_off": bool(acc.get("tg_chat_id"))}
+        return {"login": acc["login"], "password": pw if generated else None, "vk_off": linked}
 
     def remove(self, data):
         login = _login(data)

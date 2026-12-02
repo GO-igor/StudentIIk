@@ -268,7 +268,7 @@
       const login = el("td", "ad-login");
       login.append(el("b", null, a.login));
       if (!a.can_login) login.append(badge("вход закрыт", "off"));
-      if (a.telegram) login.append(badge("Telegram", "tg"));
+      if (a.vk) login.append(badge("VK", "tg"));
       const role = cell(null, "Роль");
       role.append(a.role === "starosta" ? badge("староста", "star") : document.createTextNode("студент"));
       const notes = cell(null, "Записей", "num");
@@ -362,7 +362,7 @@
       const out = await call("POST", "/api/admin/account/password", { login: pwLogin, password: $("pw-input").value });
       closeModal("pw-modal");
       await reload();
-      const tg = out.telegram_off ? " Telegram этого аккаунта отключён: снова подключиться — /login логин пароль боту." : "";
+      const tg = out.vk_off ? " VK отключён. Для подключения получи новый код на сайте." : "";
       if (out.password) showPassword(`Новый пароль для ${out.login}`, "Передай его студенту." + tg, out.password);
       else toast("Пароль изменён." + tg);
     } catch (err) {
@@ -557,7 +557,7 @@
   });
 
   $("cleanup").addEventListener("click", () => {
-    ask("Удалить прошедшее?", `Прошедшие объявления и Д/З старост и напоминания, время которых прошло (по часам сайта сейчас ${when(state.now)}), ` +
+    ask("Удалить прошедшее?", `Прошедшие объявления и Д/З старост и напоминания старше недели после срабатывания (по часам сайта сейчас ${when(state.now)}), ` +
       "удалятся у всех, даже если студент их ещё не видел.", "Удалить", async () => {
       const out = await call("POST", "/api/admin/cleanup", {});
       await Promise.all([loadPosts(), reload(), $("notes-login").value ? loadNotes() : null]);

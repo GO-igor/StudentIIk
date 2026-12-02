@@ -11,7 +11,7 @@ def subject_name(code):
 
 
 def reminder_line(r):
-    """Строка сработавшего напоминания (из due_reminders) — для чата и Telegram."""
+    """Строка сработавшего напоминания (из due_reminders) — для чата и VK."""
     if r.get("subject"):
         c = dt.datetime.fromisoformat(r["class_at"])
         what = f"Д/З к паре «{r['subject']}» ({c:%d.%m} в {c:%H:%M})"
@@ -62,10 +62,18 @@ class Records:
         fire, err = remind_time(self.now, in_minutes, in_hours, in_days, at)
         if err:
             return {"error": err}
-        full = self._notes_full(homework=False)
-        if full:
-            return full
-        self.store.add_note(self.account_id, text.strip(), fmt(fire) if fire else None, created=fmt(self.now))
+        if fire is None:
+            return {"error": "ask_note_time", "text": text.strip()}
+        return self.save_note(text, fire)
+
+    def save_note(self, text, fire=None):
+        """Диалог вызывает без fire только после явного отказа от напоминания."""
+        with self.store.db:
+            self.store.db.execute("BEGIN IMMEDIATE")
+            full = self._notes_full(homework=False)
+            if full:
+                return full
+            self.store.add_note(self.account_id, text.strip(), fmt(fire) if fire else None, created=fmt(self.now))
         return {"ok": True, "fire_at": fmt(fire)} if fire else {"ok": True}
 
     def add_homework_reminder(self, subject, task=None):
@@ -87,11 +95,13 @@ class Records:
             if fire > self.now:
                 break
             after = cls  # пара уже через час или идёт: напомним к следующей
-        full = self._notes_full(homework=True)
-        if full:
-            return full
-        task = task.strip() if isinstance(task, str) else ""
-        self.store.add_note(self.account_id, task, fmt(fire), subject=code, class_at=fmt(cls), created=fmt(self.now))
+        with self.store.db:
+            self.store.db.execute("BEGIN IMMEDIATE")
+            full = self._notes_full(homework=True)
+            if full:
+                return full
+            task = task.strip() if isinstance(task, str) else ""
+            self.store.add_note(self.account_id, task, fmt(fire), subject=code, class_at=fmt(cls), created=fmt(self.now))
         return {"ok": True, "subject": name, "class_at": fmt(cls), "fire_at": fmt(fire)}
 
     def list_notes(self, kind=None):
