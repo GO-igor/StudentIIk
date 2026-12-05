@@ -1,7 +1,7 @@
 """Планировщик и Telegram-бот: Ишка сам пишет студенту, даже когда чат закрыт.
 Раз в минуту смотрит в базу (db/ishka.sqlite) и отправляет в Telegram тем, кто подключил бота:
     ⏰ напоминания, время которых пришло (и напоминания о Д/З), — после отправки удаляет их, как и чат;
-    📢 новые объявления и Д/З от старосты — каждое один раз (кому отправлено, помнит таблица post_sent);
+    📢 новые объявления и напоминания о Д/З от старосты в назначенное время — каждое один раз (кому отправлено, помнит таблица post_sent);
     ☀️ утренний брифинг в 7:30 — пары, объявления старосты и напоминания (если чат уже показал его сегодня — не шлёт).
 Студент подключается сам: находит бота в Telegram и пишет /login логин пароль (сообщение с паролем бот удаляет).
 /logout — отключить. Пока бот не подключён, напоминания по-прежнему показывает chat.py.
@@ -13,10 +13,10 @@
     python notify.py --once --now "2026-10-16 07:30" --login ivanov   # проверка: прислать ivanov то, что пришло бы в этот момент
 --db — другая база (как у chat.py и accounts.py), --now — подменить время (только с --once; база тогда не меняется,
 как у chat.py), --login — только этому аккаунту, --no-brief — без утреннего брифинга."""
-import argparse, datetime as dt, getpass, http.client, json, os, re, sqlite3, sys, time, unicodedata
+import argparse, datetime as dt, getpass, http.client, json, os, re, sqlite3, ssl, sys, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from backend import Backend
-from dates import fmt
+from dates import WD_SHORT, fmt, when
 from records import reminder_line
 from store import DEFAULT_DB, Store, login_key
 
@@ -26,7 +26,6 @@ BRIEF_FROM, BRIEF_TO = dt.time(7, 30), dt.time(12, 0)  # как в chat.py: по
 MAX_LOGIN_FAILS, LOGIN_PAUSE = 5, dt.timedelta(minutes=10)  # подбор пароля: после 5 ошибок — пауза 10 минут
 MAX_LEN = 4096  # Telegram не принимает сообщение длиннее (в единицах UTF-16): длинное режем на части по строкам
 TOKEN_RE = re.compile(r"\d+:[A-Za-z0-9_-]{20,}")  # вид токена от @BotFather: 123456789:AA…
-WD = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 HELP = ("Привет! Я Ишка 🙂 Буду присылать сюда напоминания, объявления и Д/З от старосты и утренний брифинг в 7:30.\n\n"
         "Подключиться: /login логин пароль (сообщение с паролем я сразу удалю)\n"
         "Отключиться: /logout\n\n"
@@ -39,14 +38,32 @@ class TelegramError(Exception):
         self.code = code
 
 
+class TelegramCertificateError(TelegramError):
+    pass
+
+
+def telegram_tls_context():
+    """macOS проверяет сертификаты по системным правилам доверия."""
+    if sys.platform == "darwin" and not any(os.environ.get(key) for key in ("SSL_CERT_FILE", "SSL_CERT_DIR")):
+        try:
+            import truststore
+        except ModuleNotFoundError as e:
+            if e.name != "truststore":
+                raise
+        else:
+            return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    return ssl.create_default_context()
+
+
 class Telegram:
     def __init__(self, token):
         self.token, self.base = token, f"{API.rstrip('/')}/bot{token}/"
+        self.tls = telegram_tls_context()
 
     def call(self, method, http_timeout=30, **params):
         data = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}).encode()
         try:
-            with urllib.request.urlopen(self.base + method, data, timeout=http_timeout) as r:
+            with urllib.request.urlopen(self.base + method, data, timeout=http_timeout, context=self.tls) as r:
                 out = json.load(r)
         except urllib.error.HTTPError as e:
             try:
@@ -55,7 +72,10 @@ class Telegram:
                 raise TelegramError(e.code, e.reason)
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
             # в тексте других ошибок бывает адрес запроса, а в нём токен: печатаем только причину
-            why = str(e.reason) if isinstance(e, urllib.error.URLError) else type(e).__name__
+            reason = e.reason if isinstance(e, urllib.error.URLError) else e
+            if isinstance(reason, ssl.SSLCertVerificationError):
+                raise TelegramCertificateError(0, reason.verify_message) from None
+            why = str(reason) if isinstance(e, urllib.error.URLError) else type(e).__name__
             raise TelegramError(0, f"нет связи с Telegram ({why.replace(self.token, '<токен>')})")
         if not isinstance(out, dict) or not out.get("ok"):
             out = out if isinstance(out, dict) else {}
@@ -100,22 +120,9 @@ class DryRun:
         print(f"→ {chat_id}: {text}\n")
 
 
-def when(s):
-    """'2026-10-17 10:00' → 'сб 17.10 в 10:00', '2026-10-17' → 'сб 17.10'."""
-    d = dt.datetime.fromisoformat(s if " " in s else s + " 00:00")
-    return f"{WD[d.weekday()]} {d:%d.%m}" + (f" в {d:%H:%M}" if " " in s else "")
-
-
-def post_text(p, due=None):
-    """Объявление или Д/З от старосты одним сообщением."""
-    if p["kind"] == "homework":
-        return f"📚 Староста задал Д/З по предмету «{p['subject']}»: {p['task']}" + (f" (к {when(due or p['due'])})")
-    return f"📢 Объявление от старосты: {p['text']}" + (f" ({when(p['at'])})" if p.get("at") else "")
-
-
 def brief_text(s):
     """Утренний брифинг из get_daily_brief без модели. None — сказать нечего (нет пар, объявлений и напоминаний)."""
-    lines = [f"☀️ Доброе утро! Сегодня {WD[dt.date.fromisoformat(s['date']).weekday()]} "
+    lines = [f"☀️ Доброе утро! Сегодня {WD_SHORT[dt.date.fromisoformat(s['date']).weekday()]} "
              f"{dt.date.fromisoformat(s['date']):%d.%m}, {s['week']} неделя."]
     if s.get("holiday"):
         lines.append("Нерабочий день, пар нет 🎉")
@@ -181,16 +188,8 @@ def _tick_account(store, tg, now, acc, brief, save):
     out = []  # (текст или None, что отметить после отправки)
     for r in b.due_reminders(delete=False):
         out.append((reminder_line(r), ("note", r["id"])))
-    done = store.sent_posts(acc["id"])
-    for p in b._posts():
-        if p["id"] in done or p["author_id"] == acc["id"] or p["created"] < (acc["tg_since"] or ""):
-            continue
-        due = None
-        if p["kind"] == "homework":
-            due = b._post_due(p)
-            if (due <= now_s) if " " in due else (due < today):  # срок у этого студента уже прошёл (как в брифинге)
-                continue
-        out.append((post_text(p, due), ("post", p["id"])))
+    for post_id, text in b.post_notifications(store.sent_posts(acc["id"]), since=acc["tg_since"]):
+        out.append((text, ("post", post_id)))
     if brief and BRIEF_FROM <= now.time() < BRIEF_TO and acc["brief_date"] != today:
         s = b.get_daily_brief("today")
         out.append((None if "error" in s else brief_text(s), ("brief", today)))
@@ -214,6 +213,8 @@ def _tick_account(store, tg, now, acc, brief, save):
                     break
                 # 400 — Telegram не примет это сообщение и потом: пропускаем его, чтобы не мешало остальным
                 _log(now, f"{acc['login']}: Telegram не принял сообщение ({e}), пропускаю его")
+                if what == "post":  # запись группы не отмечаем доставленной без подтверждения Telegram
+                    continue
         if not save:
             continue
         try:
@@ -343,6 +344,10 @@ def main():
     tg = Telegram(get_token())
     try:
         me = tg.call("getMe")
+    except TelegramCertificateError as e:
+        hint = " Установи зависимости: python -m pip install -r requirements.txt." if sys.platform == "darwin" else ""
+        raise SystemExit(f"Не удалось проверить TLS-сертификат Telegram ({e}).{hint} "
+                         "Если ошибка повторится, проверь доверенные сертификаты системы и настройки прокси/VPN.")
     except TelegramError as e:
         raise SystemExit(f"Нет связи с Telegram ({e}): проверь интернет" if e.code == 0 else
                          f"Telegram не принял токен ({e}): возьми актуальный у @BotFather")

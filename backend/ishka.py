@@ -9,7 +9,7 @@ Dialog — один разговор: история, номера показа�
 """
 import datetime as dt, json, threading, urllib.error, urllib.request
 from backend import Backend
-from dates import with_words
+from dates import fmt, with_words
 from conversation import Conversation
 from system_prompt import system
 from records import reminder_line
@@ -353,7 +353,7 @@ class Dialog:
                 self.msgs[1:] = [tool_msg(m["name"], with_words(json.loads(m["content"]), self.now)) if m["role"] == "tool" else m
                                  for m in self.msgs[1:]]
 
-    def tick(self, on_event):
+    def tick(self, on_event, *, web=False):
         """Перед каждым вопросом и раз в минуту, пока студент молчит: часы, сработавшие напоминания и утренний
         брифинг. on_event({"kind": "reminder", "text": ...}) или on_event(ответ turn с "brief": True) — сразу,
         по порядку. Возвращает True, если что-то было."""
@@ -372,6 +372,18 @@ class Dialog:
             if key not in self.told:
                 self.told.add(key)
                 on_event({"kind": "reminder", "text": reminder_line(r)})
+                printed = True
+        if web and not self.acc.get("guest"):
+            seen = self.store.sent_posts(self.acc["id"], "web")
+            for post_id, text in self.backend.post_notifications(seen):
+                key = ("post", post_id)
+                if self.frozen or not self.store.delivery_channels:
+                    if key in self.told:
+                        continue
+                    self.told.add(key)
+                elif not self.store.mark_post_sent(post_id, self.acc["id"], fmt(self.now), "web"):
+                    continue
+                on_event({"kind": "reminder", "text": text})
                 printed = True
         if cur and (cur.get("brief_date") or "") > (self.brief_day or ""):
             self.brief_day = cur["brief_date"]

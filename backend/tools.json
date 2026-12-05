@@ -337,6 +337,10 @@
       "type": "string",
       "description": "next_class|tomorrow|monday..saturday|YYYY-MM-DD"
      },
+     "remind_at": {
+      "type": "string",
+      "description": "Когда напомнить студентам, если староста указал время: HH:MM, tomorrow HH:MM или YYYY-MM-DD HH:MM. По умолчанию за сутки до пары."
+     },
      "subgroup": {
       "type": "integer",
       "enum": [

@@ -306,9 +306,9 @@ class App:
                 if blocked:  # модели вопрос не показываем и в историю не кладём
                     on_event(blocked)
                     return
-                d.tick(on_event)
+                d.tick(on_event, web=True)
                 on_event(d.turn(text))
-                d.tick(on_event)
+                d.tick(on_event, web=True)
             new = self.events(s, run)
             return {"events": new if after is None else s.after(after), "at": at, "n": user["n"], "sid": s.sid}
 
@@ -319,7 +319,7 @@ class App:
         try:
             if not self.refresh(s):
                 return None
-            new = self.events(s, s.dialog.tick)
+            new = self.events(s, lambda emit: s.dialog.tick(emit, web=True))
             return {"events": new if after is None else s.after(after), "busy": False, "sid": s.sid}
         finally:
             s.lock.release()

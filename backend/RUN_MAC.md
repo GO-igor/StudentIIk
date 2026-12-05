@@ -82,7 +82,7 @@ git clone https://github.com/GO-igor/StudentIIk.git
 cd StudentIIk/backend
 python3 -m venv .venv
 source .venv/bin/activate
-pip install jinja2
+python -m pip install -r requirements.txt
 ```
 
 - Если Mac предложит установить «инструменты разработчика» (нужны для `git`), соглашайся и повтори команды после установки.
@@ -240,7 +240,7 @@ python diag_server.py --subgroup 2 --english "Аксёнова Н. В."
 
 Устанавливать ничего не нужно. Окно 1: шаг 4. Окно 2: шаг 6. Окно 3, если нужны уведомления в Telegram: «Уведомления в Telegram» в шаге 6. Те же шаги коротко, без установки, и подробная проверка «Умного старосты» собраны в [RUN_QUICK.md](RUN_QUICK.md).
 
-Если я написал, что обновил проект на GitHub, скачай обновления в окне 2: `cd ~/StudentIIk/backend && git pull`, затем `source .venv/bin/activate && pip install jinja2`.
+Если я написал, что обновил проект на GitHub, скачай обновления в окне 2: `cd ~/StudentIIk/backend && git pull`, затем `source .venv/bin/activate && python -m pip install -r requirements.txt`.
 
 ## Если что-то не так
 

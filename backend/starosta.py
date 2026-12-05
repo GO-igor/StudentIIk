@@ -4,7 +4,8 @@
 import datetime as dt
 from campus import Campus, ENG_TEACHERS, GUARD, SUBJECTS, resolve_subject
 from conversation import Rec
-from dates import fmt, parse_at, parse_day
+from dates import fmt, parse_at, parse_day, remind_time, when
+from records import HOMEWORK_EVENING
 
 POST_LIMIT = 10  # сколько действующих объявлений и Д/З (вместе) может быть у группы
 ANNOUNCE_DAYS = 7  # сколько хранится объявление без даты
@@ -42,6 +43,13 @@ def _blocked(p):
     return GUARD.check_obj({k: p.get(k) for k in ("subject", "task", "text")})
 
 
+def post_text(p, due):
+    """Объявление или Д/З от старосты одним сообщением."""
+    if p["kind"] == "homework":
+        return f"📚 Д/З от старосты по предмету «{p['subject']}»: {p['task']} (к {when(due)})"
+    return f"📢 Объявление от старосты: {p['text']}" + (f" ({when(p['at'])})" if p.get("at") else "")
+
+
 class Starosta:
     """Нужны self.now, self.profile (group, role, subgroup…), self.store, self.account_id, self.conv, self.limits."""
 
@@ -58,6 +66,30 @@ class Starosta:
             return p["due"]
         prof = dict(self.profile, subgroup=p["subgroup"]) if p.get("subgroup") else self.profile  # Д/З подгруппе
         return homework_due(Reader(dt.datetime.fromisoformat(p["created"]), prof), p["code"], p["subject"], p["spec"]).get("due", p["due"])
+
+    def post_notifications(self, seen, since=None):
+        """Пары (id, текст) для текущего студента. since — начало подписки на Telegram."""
+        now = fmt(self.now)
+        for p in self._posts():
+            if p["id"] in seen or p["author_id"] == self.account_id:
+                continue
+            fire, due = p["created"], None
+            if p["kind"] == "homework":
+                due = self._post_due(p)
+                deadline = due if " " in due else due + " 23:59"
+                if deadline <= now:
+                    continue
+                if p.get("remind_at"):
+                    fire = p["remind_at"]
+                else:
+                    # Для срока без пары известно только число. Как в личных Д/З, напоминаем накануне вечером.
+                    start = dt.datetime.fromisoformat(due)
+                    if " " not in due:
+                        start = dt.datetime.combine(start.date(), HOMEWORK_EVENING)
+                    fire = fmt(start - dt.timedelta(days=1))
+                fire = max(fire, p["created"])  # задание выдали меньше чем за сутки до пары
+            if (since or "") <= fire <= now:
+                yield p["id"], post_text(p, due)
 
     def starosta_news(self):
         """Всё действующее от старосты по времени: объявления (text, at) и Д/З (subject, task, due)."""
@@ -131,7 +163,7 @@ class Starosta:
             return full
         return {"ok": True} | data | {"until": until} | self._post("announcement", data, until, subgroup)
 
-    def group_add_homework(self, subject, task, due="next_class", subgroup=None):
+    def group_add_homework(self, subject, task, due="next_class", subgroup=None, remind_at=None):
         err = self._starosta(subgroup)
         if err:
             return err
@@ -161,8 +193,16 @@ class Starosta:
         full = self._posts_full()
         if full:
             return full
-        sent = self._post("homework", {"code": code, "subject": name, "task": task, "due": r["due"], "spec": due}, until, subgroup)
+        data = {"code": code, "subject": name, "task": task, "due": r["due"], "spec": due}
         out = {"ok": True, "subject": name, "due": r["due"]}
+        if remind_at is not None:
+            fire, err = remind_time(self.now, at=remind_at)
+            if err or fire is None:
+                return {"error": err or "bad_time"}
+            if fmt(fire) >= min(d if " " in d else d + " 23:59" for d in dues):
+                return {"error": "reminder_after_due"}
+            data["remind_at"] = out["remind_at"] = fmt(fire)
+        sent = self._post("homework", data, until, subgroup)
         if len(dues) > 1:
             out["due_differs"] = True  # у разных подгрупп (групп английского) пара в разное время
         elif r["no_class_that_day"]:

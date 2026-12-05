@@ -7,7 +7,7 @@ WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", 
 MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
 WD_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}( [0-9]{2}:[0-9]{2})?")
-MOMENT_KEYS = ("fire_at", "class_at", "due", "at")  # момент: «в пт 23 октября в 09:00», «завтра», «сегодня в 10:25»
+MOMENT_KEYS = ("fire_at", "class_at", "due", "at", "remind_at")  # момент: «в пт 23 октября в 09:00», «завтра», «сегодня в 10:25»
 
 
 def fmt(t: dt.datetime) -> str:
@@ -88,6 +88,12 @@ def remind_time(now, in_minutes=None, in_hours=None, in_days=None, at=None):
     else:
         return None, None
     return (fire, None) if fire > now else (None, "time_in_past")
+
+
+def when(s):
+    """'2026-10-17 10:00' → 'сб 17.10 в 10:00', '2026-10-17' → 'сб 17.10'."""
+    d = dt.datetime.fromisoformat(s if " " in s else s + " 00:00")
+    return f"{WD_SHORT[d.weekday()]} {d:%d.%m}" + (f" в {d:%H:%M}" if " " in s else "")
 
 
 def date_words(d: dt.date) -> str:

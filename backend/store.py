@@ -49,13 +49,14 @@ CREATE TABLE IF NOT EXISTS group_posts (    -- объявления и Д/З о�
 );
 CREATE INDEX IF NOT EXISTS group_posts_grp ON group_posts (grp, until);
 """
-# создаётся в _telegram_columns: notify.py помнит, кому что уже отправил
+# Каждая запись старосты доставляется независимо на сайт и в Telegram.
 POST_SENT = """
-CREATE TABLE IF NOT EXISTS post_sent (      -- кому бот уже отправил объявление или Д/З старосты (не слать дважды)
+CREATE TABLE IF NOT EXISTS post_sent (
     post_id INTEGER NOT NULL REFERENCES group_posts(id) ON DELETE CASCADE,
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     sent_at TEXT NOT NULL,
-    PRIMARY KEY (post_id, account_id)
+    channel TEXT NOT NULL DEFAULT 'telegram',
+    PRIMARY KEY (account_id, channel, post_id)
 );
 """
 
@@ -193,21 +194,35 @@ class Store:
         """База до 15.10.2026: без Telegram (tg_chat_id, tg_since и таблица post_sent). Не в SCHEMA, чтобы старую базу,
         открытую только для чтения или занятую другим процессом, можно было читать, как раньше."""
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(accounts)")}
-        tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         indexes = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-        self.telegram = {"tg_chat_id", "tg_since"} <= cols  # False — старую базу пока не удалось перенести (занята)
-        if self.telegram and "post_sent" in tables and "accounts_tg" in indexes:
+        post_cols = {r[1] for r in self.db.execute("PRAGMA table_info(post_sent)")}
+        self.telegram = {"tg_chat_id", "tg_since"} <= cols
+        self.delivery_channels = "channel" in post_cols
+        if self.telegram and self.delivery_channels and "accounts_tg" in indexes:
             return
         try:
-            for c, t in (("tg_chat_id", "INTEGER"), ("tg_since", "TEXT")):
-                if c not in cols:
-                    self.db.execute(f"ALTER TABLE accounts ADD COLUMN {c} {t}")
-            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS accounts_tg ON accounts (tg_chat_id)")
-            self.db.execute(POST_SENT)
-            self.db.commit()
-            self.telegram = True
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                # Пока ждали запись, второй процесс мог закончить перенос.
+                cols = {r[1] for r in self.db.execute("PRAGMA table_info(accounts)")}
+                for c, t in (("tg_chat_id", "INTEGER"), ("tg_since", "TEXT")):
+                    if c not in cols:
+                        self.db.execute(f"ALTER TABLE accounts ADD COLUMN {c} {t}")
+                self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS accounts_tg ON accounts (tg_chat_id)")
+                post_cols = {r[1] for r in self.db.execute("PRAGMA table_info(post_sent)")}
+                if post_cols and "channel" not in post_cols:
+                    self.db.execute("ALTER TABLE post_sent RENAME TO old_post_sent")
+                    self.db.execute(POST_SENT)
+                    # Старый бот присылал Д/З при публикации. Напоминание по расписанию ещё предстоит.
+                    self.db.execute("""INSERT INTO post_sent (post_id, account_id, sent_at, channel)
+                                       SELECT s.post_id, s.account_id, s.sent_at,
+                                              CASE WHEN p.kind = 'homework' THEN 'publication' ELSE 'telegram' END
+                                       FROM old_post_sent s JOIN group_posts p ON p.id = s.post_id""")
+                    self.db.execute("DROP TABLE old_post_sent")
+                else:
+                    self.db.execute(POST_SENT)
+            self.telegram = self.delivery_channels = True
         except sqlite3.OperationalError as e:
-            self.db.rollback()
             if "readonly" not in str(e) and "locked" not in str(e):
                 raise
 
@@ -397,9 +412,11 @@ class Store:
     # ---------- Telegram (notify.py) ----------
     def link_telegram(self, account_id, chat_id, now):
         """Чат подключён к аккаунту. Один чат — один аккаунт: у прежнего аккаунта этого чата он отключается."""
-        self.db.execute("UPDATE accounts SET tg_chat_id = NULL, tg_since = NULL WHERE tg_chat_id = ?", (chat_id,))
-        self.db.execute("UPDATE accounts SET tg_chat_id = ?, tg_since = ? WHERE id = ?", (chat_id, now, account_id))
-        self.db.commit()
+        with self.db:
+            self.db.execute("UPDATE accounts SET tg_chat_id = NULL, tg_since = NULL WHERE tg_chat_id = ? AND id != ?",
+                            (chat_id, account_id))
+            self.db.execute("""UPDATE accounts SET tg_since = CASE WHEN tg_chat_id = ? THEN tg_since ELSE ? END,
+                               tg_chat_id = ? WHERE id = ?""", (chat_id, now, chat_id, account_id))
 
     def unlink_telegram(self, chat_id):
         """Отключить чат. Возвращает логин аккаунта или None, если чат не был подключён."""
@@ -412,12 +429,21 @@ class Store:
         rows = self.db.execute("SELECT * FROM accounts WHERE tg_chat_id IS NOT NULL ORDER BY id").fetchall()
         return [{k: r[k] for k in r.keys() if k != "pw_hash"} for r in rows]
 
-    def sent_posts(self, account_id):
-        return {r[0] for r in self.db.execute("SELECT post_id FROM post_sent WHERE account_id = ?", (account_id,))}
+    def sent_posts(self, account_id, channel="telegram"):
+        if not self.delivery_channels:  # старая база только для чтения, например notify.py --dry-run
+            if channel == "web":
+                return set()
+            return {r[0] for r in self.db.execute("""SELECT s.post_id FROM post_sent s JOIN group_posts p ON p.id = s.post_id
+                                                     WHERE s.account_id = ? AND p.kind = 'announcement'""", (account_id,))}
+        return {r[0] for r in self.db.execute("SELECT post_id FROM post_sent WHERE account_id = ? AND channel = ?",
+                                              (account_id, channel))}
 
-    def mark_post_sent(self, post_id, account_id, now):
-        self.db.execute("INSERT OR IGNORE INTO post_sent (post_id, account_id, sent_at) VALUES (?, ?, ?)", (post_id, account_id, now))
-        self.db.commit()
+    def mark_post_sent(self, post_id, account_id, now, channel="telegram"):
+        """Только один открытый сеанс покажет запись. Староста мог удалить её с момента выборки."""
+        with self.db:
+            cur = self.db.execute("""INSERT OR IGNORE INTO post_sent (post_id, account_id, sent_at, channel)
+                                     SELECT id, ?, ?, ? FROM group_posts WHERE id = ?""", (account_id, now, channel, post_id))
+        return cur.rowcount == 1
 
     def set_brief_date(self, account_id, day):
         self.db.execute("UPDATE accounts SET brief_date = ? WHERE id = ?", (day, account_id))
